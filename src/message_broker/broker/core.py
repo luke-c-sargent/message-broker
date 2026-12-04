@@ -40,6 +40,16 @@ class Limits:  # every default is provisional (spec section 12)
     session_ttl: float = 6 * HOURS  # a hard limit on a session's life
     recv_batch_bytes: int = 8 * MiB
 
+    def validate(self) -> None:
+        """Refuse limits under which a legal frame could never be queued: its `queue_full` would never clear."""
+        if self.queue_bytes < self.max_frame:
+            raise ValueError(f"queue_bytes ({self.queue_bytes}) is below max_frame ({self.max_frame})")
+        if self.session_bytes < self.max_frame:
+            raise ValueError(f"session_bytes ({self.session_bytes}) is below max_frame ({self.max_frame})")
+        if self.small_queue_bytes < min(self.small_frame_bytes, self.max_frame):
+            raise ValueError(f"small_queue_bytes ({self.small_queue_bytes}) is below small_frame_bytes "
+                             f"({self.small_frame_bytes})")
+
 
 def _h(cred: str) -> str:  # store hashes so a lookup does not leak the credential by timing
     return hashlib.sha256(cred.encode()).hexdigest()
@@ -70,6 +80,7 @@ class BrokerCore:
     def __init__(self, master_secret: str, limits: Limits | None = None, store: Store | None = None,
                  clock: Callable[[], float] = time.monotonic):
         self.master, self.lim, self.now = master_secret.encode(), limits or Limits(), clock
+        self.lim.validate()
         self.store = store or MemoryStore(clock)
         self.sessions: dict[str, _Session] = {}
         self._entry_ids, self._tasks = 0, set()

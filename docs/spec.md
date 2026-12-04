@@ -38,7 +38,7 @@ This glossary is the authority for the words in this specification.
 | **Channel** | One conversation between two nodes: RPC (one request, one reply) or stream (ordered bytes both ways). |
 | **Endpoint** | The part of a node that speaks the frame protocol: it opens and answers channels, cuts messages into frames, and acknowledges, orders and de-duplicates received frames. It keeps several `recv` calls open, and each loop is a **poller**. |
 | **Lane** | One of an address's two queues: small frames (heartbeats, control calls) and bulk frames (section 7.4). |
-| **Lease** | How long a session may go without a **lease renewal**, which is the launcher's `renew` call. When it runs out, the session ends. |
+| **Lease** | How long a session may go without a **lease renewal** (the launcher's `renew` call). Registration counts as the first. When it runs out, the session ends. |
 | **Session TTL** | A hard limit on a session's life, counted from registration. |
 | **Frame TTL** | How long a frame may wait in a queue before the broker drops it (`ttl` on `send`, at most `frame_ttl`). |
 | **Heartbeat** | A small periodic message the application sends to show a node is alive (Flower's `send-node-heartbeat`, FLARE's PING). To the broker it is an ordinary small frame. Not the lease renewal. |
@@ -62,10 +62,10 @@ An adapter MUST ignore (drop) a frame whose `src` it does not expect. Example: t
 ### 4.1 Lifecycle
 
 1. The launcher calls `register` with the **master secret**. The broker creates a session and returns the `session_id` and an **admin credential**.
-2. The launcher calls `mint` with the admin credential and a list of addresses. The broker returns one **node credential** for each address. A session holds at most `max_nodes` nodes (*provisional*: 64). `mint` may be called again later to add nodes (late joiners, replacements). If the response to a `mint` is lost, the launcher repeats the call. An address that has not yet joined (section 9.2) is minted again with a new credential, and the old credential stops working. An address that has already joined returns `conflict`. A `mint` is all or nothing. It returns `bad_frame` for an invalid or duplicate address, or if it would pass `max_nodes`.
+2. The launcher calls `mint` with the admin credential and a list of addresses. The broker returns one **node credential** per address. A session holds at most `max_nodes` nodes (*provisional*: 64). `mint` may be called again to add nodes (late joiners, replacements). It is all or nothing: `bad_frame` for an invalid or duplicate address, or if it would pass `max_nodes`. An address that has not joined (section 9.2) is minted again with a new credential and the old one stops working, so a launcher can repeat a `mint` whose response was lost. An address that has joined gives `conflict`.
 3. The launcher gives each node a connection string that carries its own credential. How the string reaches a process is the orchestrator's job (an environment variable, a job parameter, a file). Each adapter is also told its own address and its peers' addresses by the orchestrator.
 4. Nodes exchange frames. The launcher renews the lease with the `renew` operation.
-5. The session ends when any of these happens: `revoke` is called; the lease lapses; the session TTL is reached. When a session ends, the broker deletes its credentials and queues. Every channel is closed. Pending `recv` calls return `session_gone`.
+5. The session ends when any of these happens: `revoke` is called; the lease lapses; the session TTL is reached. When a session ends, the broker deletes its credentials and queues, and pending `recv` calls return `session_gone`. Endpoints treat `session_gone` as closing all their channels.
 
 `revoke` is idempotent. After the session is gone, an expired, revoked and never-existing session all look the same to a caller.
 
@@ -73,17 +73,17 @@ An address is 1 to 64 characters from `A-Z a-z 0-9 _ -`. This keeps addresses sa
 
 ### 4.2 Lease and session TTL
 
-- **Lease:** the session lives `lease` seconds after the last lease renewal. `lease = 0` turns the lease off.
+- **Lease:** the session lives `lease` seconds after the last lease renewal, or after registration if there is none. `lease = 0` turns the lease off.
 - **Session TTL:** `session_ttl` seconds from registration. Lease renewals do not extend it.
 - Only the admin credential may call `renew`.
-- The lease detects that the launcher is gone (a killed task) and stops the session from leaking. Whether the loss of a particular node should end the session is a policy for the launcher. The launcher reads `presence` (section 9.2) and calls `revoke` when its own rule is broken, for example "the hub node has been silent for 60 seconds".
+- The lease detects that the launcher is gone (a killed task) and stops the session from leaking. Ending the session for a lost node is the launcher's policy (section 9.2, presence).
 
 ### 4.3 Credential kinds and permissions
 
 | Credential | Held by | Allowed |
 |---|---|---|
 | **Master secret** | Whoever runs the broker, and the launchers it trusts | `register` only. |
-| **Admin credential** | Launcher only | `mint`, `revoke`, `renew`, `presence`, `stats`, `alive`. |
+| **Admin credential** | Launcher only | `mint`, `revoke`, `renew`, `presence`, `stats`, `alive`, `info`. |
 | **Node credential** | One node | `alive`, `info`, `ack`; `send` to any address in its session; `recv` from its own address only. |
 
 The broker enforces these rules for node credentials:
@@ -172,54 +172,61 @@ The broker does not promise order (section 7). The receiving endpoint therefore:
 - delivers frames to the adapter strictly in `seq` order;
 - **remembers closed channels.** When a channel closes, the receiver keeps its `(src, ch)` for `2 × frame_ttl` and drops every frame for it. Without this, a late copy of an `open` (see section 7.1) would look like a new channel and run the request again. The time is enough because an opener's deadline is at most `frame_ttl` and the broker drops any frame older than `frame_ttl`.
 
-Out-of-order delivery is normal: pollers compete (section 7.2), and a frame whose ack was lost returns only after `ack_timeout`, by which time many later frames may have arrived. The limit is therefore in bytes, not in pollers: `reorder_bytes` (*provisional*: 64 MiB per channel).
+Out-of-order delivery is normal (pollers compete, section 7.2; a frame whose ack was lost returns only after `ack_timeout`, when many later frames may have arrived). So the hold limit is in bytes, not pollers: `reorder_bytes` (*provisional*: 64 MiB per channel).
 
 ## 7. Delivery
 
 ### 7.1 Broker guarantee: at least once, with acknowledgement
 
 - `send` returns success only when the broker has accepted the frame into the destination queue. A `send` may carry a `ttl` in seconds. The default and the maximum is `frame_ttl` (*provisional*: 120 s). The broker drops a frame that is still queued when its `ttl` ends, and never delivers it. The broker uses its own clock only, so nodes need no shared clock.
-- `recv` returns frames, each with a `delivery_id`. The poller calls `ack` as soon as the adapter holds the frame in its own memory. That is **receipt**, not the end of handling, and the ack is its own call, not part of the next `recv`. A frame that is not acknowledged within `ack_timeout` (*provisional*: 5 s) goes back to the queue and may be delivered again, to any poller of that address. A node that fails after the ack loses the frame. For an RPC the opener's deadline then ends the call, and the application retries as a new channel.
-- A sender that does not know whether a `send` worked (a network error) sends the **same frame again, with the same `seq`**. The receiver's duplicate rule (section 6.3) removes the extra copy. A receiver acknowledges a duplicate too, and then drops it.
+- `recv` returns frames, each with a `delivery_id`. The poller calls `ack` as soon as the adapter holds the frame in its own memory. That is **receipt**, not the end of handling, and the ack is its own call, not part of the next `recv`. A frame that is not acknowledged within `ack_timeout` (*provisional*: 5 s) goes back to the queue and may be delivered again, to any poller of that address. A node that fails after the ack loses the frame (section 7.3).
+- A sender unsure whether a `send` worked (a network error) sends the **same frame again, with the same `seq`**. The receiver acknowledges the copy and drops it (section 6.3).
 
 ### 7.2 Competing pollers
 
 Several pollers may call `recv` at the same time on one address. The broker delivers each frame to exactly one of them at a time. Order across pollers is not defined. The endpoint restores order (section 6.3).
 
-### 7.3 What the broker does not promise
+### 7.3 Faults and who handles them
 
-- It does not promise order. The endpoint restores it.
-- It does not keep frames across a broker restart with the default store, which is in memory. After a restart, all sessions are gone. Callers see `session_gone`. The orchestrator then starts the whole exchange again.
-- It does not promise that an **application** retry is a duplicate. If an application retries a call, that is a new channel with a new `ch`. The endpoint cannot remove it. Adapters that need this (Flower) rely on the application's own tolerance (section 11.1).
+The broker promises neither order nor exactly-once delivery.
+
+| Fault | Handled by | How |
+|---|---|---|
+| Frames arrive out of order | endpoint | Holds and delivers in `seq` order (section 6.3). |
+| A frame arrives twice (lost ack, sender retry) | endpoint | Drops it by `seq`, and remembers closed channels (section 6.3). |
+| An ack is lost or late | broker | Redelivers after `ack_timeout` (section 7.1). |
+| A node fails after the ack | application | The frame is lost. An RPC ends at the opener's deadline, and the application retries as a new channel. |
+| The application retries a call | nobody | A new channel with a new `ch`, so the endpoint cannot tell it is a retry. Flower relies on the application's tolerance (section 11.1). |
+| The broker restarts (default in-memory store) | orchestrator | All sessions are gone and callers see `session_gone`. The orchestrator starts the exchange again. |
 
 ### 7.4 Lanes, limits and backpressure
 
 Each address has two **lanes**: `small`, for frames up to `small_frame_bytes` (*provisional*: 64 KiB), such as application heartbeats and control calls, and `bulk`, for the rest. The broker picks the lane from the frame size. Lanes are invisible to a node, except that frames may arrive in a different order than they were sent. The endpoint already copes with that (section 6.3).
 
-`recv` serves both lanes. It takes up to half of `recv_batch_bytes` from the small lane first, then gives the rest of the batch to the bulk lane. A lane with less than its half gives the rest to the other. So a small frame never waits behind queued bulk frames, and neither lane can starve the other. A node could cut bulk data into small frames to jump ahead. The small lane's own limits and the half-batch rule limit what that gains.
+`recv` serves both lanes: up to half of `recv_batch_bytes` from the small lane, then the rest of the batch from the bulk lane. A lane that fills less than its half gives the remainder to the other. So a small frame never waits behind bulk frames, and neither lane starves. A node could cut bulk data into small frames to jump ahead; the small lane's limits and the half-batch rule cap the gain.
 
 This specification bounds memory in these places. A frame counts against them while it is queued or delivered but not yet acknowledged.
 
 - Each lane of each address has a limit: `queue_frames` frames, and in bytes `small_queue_bytes` (small lane) or `queue_bytes` (bulk lane).
 - Each session has a total limit, `session_bytes`, across all its bulk lanes. The small lanes are bounded by their own limits and by `max_nodes`.
-- Each sender has a **share** of each lane's limits: `sender_share` (*provisional*: one quarter, in frames and in bytes).
+- Each sender has a **share** of each lane's limits: `sender_share` (*provisional*: one quarter, in frames and in bytes), but never less than one frame, and never less than the largest frame the lane takes, so a legal frame can always be queued.
 
-The limits are per lane so that a queue full of large frames does not refuse an application heartbeat. The share is about fairness, not only hostile nodes: when many nodes send large frames at once, a few of them cannot fill an address's queue.
+Limits are per lane so a queue full of large frames cannot refuse a heartbeat. The share is about fairness, not only hostile nodes: when many nodes send large frames at once, a few cannot fill an address's queue.
 
 When any limit would be passed, `send` fails with `queue_full`. The sender waits (exponential back-off) and tries again. A stream adapter stops reading from its local socket while a send is waiting. That lets TCP slow the application. Credit-based flow control is not part of this specification.
 
-**Redelivery must not outrun delivery.** A frame is acknowledged only after the node has received the whole `recv` response. If that takes longer than `ack_timeout`, the broker delivers the frames again while they are still arriving, and a slow link can end in a storm of redeliveries in which nothing completes (`docs/measurements.md`, section 2). Over a link of `R` bytes per second, with `p` concurrent `recv` calls that each take up to `B` bytes, a response needs about `p × B ÷ R` seconds. `ack_timeout` must be longer than that.
+**Redelivery must not outrun delivery.** A frame is acknowledged only after the node has received the whole `recv` response. If that takes longer than `ack_timeout`, the broker redelivers frames still in transit, and on a slow link nothing completes (`docs/measurements.md`, section 2). With `p` concurrent `recv` calls of up to `B` bytes each over a link of `R` bytes per second, a response takes about `p × B ÷ R` seconds. `ack_timeout` must exceed that.
 
 ## 8. Errors
 
-Broker operations use these abstract error codes. Section 10 maps them to HTTP.
+Broker operations use these abstract error codes. Section 10 maps them to HTTP, except `timeout` and `peer_gone`, which only adapters and endpoints use.
 
 | Code | Meaning | Caller action |
 |---|---|---|
 | `unauthorized` | No credential, or an unknown credential. | Stop. Do not retry. |
 | `forbidden` | The credential is valid but may not do this. | Stop. Do not retry. |
 | `session_gone` | The session ended (revoked, lease lapsed, session TTL, restart, or it never existed). | Stop. The session is over. |
-| `unknown_dest` | The destination address is not a live node of this session. | Fix the caller, or wait for the node to be minted. |
+| `unknown_dest` | The destination address has not been minted in this session. | Fix the caller, or wait for the node to be minted. |
 | `conflict` | The address has already joined, so it cannot be minted again. | Fix the caller. |
 | `queue_full` | A queue limit, the session limit or the sender's share was reached. | Retry with back-off. |
 | `too_large` | The frame is larger than `max_frame`. | Fix the caller. Do not retry. |
@@ -232,20 +239,20 @@ A channel `close` frame carries `status` with `ok` or one of these codes.
 
 ## 9. Broker API and store interface
 
-### 9.1 Data operations (node credential)
+### 9.1 Data operations (node credential unless noted)
 
 These are the operations a node can call on a broker, in language-neutral form. Section 10 gives them over HTTP.
 
 | Operation | Input | Output | Notes |
 |---|---|---|---|
 | `connect` | connection string | a connection | Fails with `unauthorized` or `session_gone`. |
-| `info` | none | `spec_version`, `max_frame`, `frame_ttl` | A caller refuses a broker whose `spec_version` it does not support. |
-| `send` | `dest`, frame, optional `ttl` | success, or an error | `dest` is any live address of the session. |
+| `info` | none | `spec_version`, `max_frame`, `frame_ttl` | Any credential. A caller refuses a broker whose `spec_version` it does not support. |
+| `send` | `dest`, frame, optional `ttl` | success, or an error | `dest` is any minted address of the session. |
 | `recv` | `wait` seconds | a list of `(delivery_id, src, frame)` with at least one entry, or empty after `wait` | Long poll. The broker holds it at most 30 s, whatever `wait` says. Reads the caller's own address. The list holds up to `recv_batch_bytes` (*provisional*: 8 MiB) of frames, and always at least one, small-lane frames first (section 7.4). Many calls may run at once. A `delivery_id` is opaque: a node only passes it back to `ack`. |
 | `ack` | list of `delivery_id` | success | Called on receipt (section 7.1). |
 | `close` | none | none | Releases the connection. |
 
-`connect` and `close` act on the client side only. They send no HTTP request, so they are not in section 10.
+`connect` and `close` act on the caller's side only. They send no HTTP request, so they are not in section 10.
 
 ### 9.2 Control operations (launcher)
 
@@ -254,12 +261,12 @@ These are the operations a node can call on a broker, in language-neutral form. 
 | `register` | master secret | none | `session_id`, admin credential |
 | `mint` | admin | list of addresses | map of address to node credential |
 | `revoke` | admin | none | none (idempotent) |
-| `renew` | admin | none | seconds left on the lease and the session TTL |
-| `alive` | any | none | seconds left, or `session_gone` |
+| `renew` | admin | none | seconds until the lease or the session TTL ends, whichever is first |
+| `alive` | any | none | the same number, or `session_gone` |
 | `presence` | admin | none | map of address to `{joined, idle}` |
 | `stats` | admin | none | counters per session (frames and bytes per address, session bytes) |
 
-**Presence.** A node is `joined` after its first successful `send` or `recv`. `idle` is the number of seconds since its latest `send`, `recv` or `ack`, or null before it has joined. A launcher that waits for all nodes to join waits for `joined`. A launcher that watches for a silent node reads `idle`.
+**Presence.** A node is `joined` after its first successful `send` or `recv`. `idle` is the number of seconds since its latest `send`, `ack`, or `recv` (when it starts or returns frames), or null if it has made no call. An empty long poll does not reset it, so a polling node can show `idle` up to its `wait`. A launcher that waits for all nodes to join waits for `joined`. A launcher that watches for a silent node reads `idle` and calls `revoke` when its own rule is broken, for example "the hub has been idle for 60 seconds".
 
 ### 9.3 Store interface
 
@@ -288,14 +295,14 @@ The endpoints are defined in `docs/openapi.yaml`. This table is a summary.
 | `alive` | `GET /sessions/{id}/alive` | `200`, JSON remaining | any |
 | `presence` | `GET /sessions/{id}/presence` | `200`, JSON | admin |
 | `stats` | `GET /sessions/{id}/stats` | `200`, JSON | admin |
-| `info` | `GET /sessions/{id}/info` | `200`, JSON | node |
+| `info` | `GET /sessions/{id}/info` | `200`, JSON | any |
 | `send` | `POST /sessions/{id}/send/{dest}?ttl=S`, body = frame (`application/octet-stream`) | `204` | node |
 | `recv` | `GET /sessions/{id}/recv?wait=S` | `200`, body = records (below); `204` if empty | node |
 | `ack` | `POST /sessions/{id}/ack`, JSON `{"ids": [...]}` | `204` | node |
 
-All requests except `register` carry `Authorization: Bearer <credential>`. The broker answers no `HEAD` requests, because a `HEAD` on `recv` would take a frame off the queue.
+All requests except `register` carry `Authorization: Bearer <credential>`. The broker answers no `HEAD` requests, because a `HEAD` on `recv` would take a frame off the queue. A request body above `max_frame` plus 1 MiB gets `413 too_large` on any route.
 
-**`recv` body.** The body is a series of records, each: 4 bytes record length (big-endian), 8 bytes `delivery_id` (big-endian), 1 byte `src` length, the `src` bytes (UTF-8), then the frame bytes (the rest of the record).
+**`recv` body.** The body is a series of records, each: 4 bytes record length (big-endian, counting the bytes after it), 8 bytes `delivery_id` (big-endian), 1 byte `src` length, the `src` bytes (UTF-8), then the frame bytes (the rest of the record).
 
 **Reverse proxy.** It SHOULD terminate TLS, because credentials travel in headers. It MUST NOT buffer responses (`recv` is a long poll), MUST accept request bodies of at least `max_frame` bytes, and MUST allow a read timeout above 30 s. `POST /sessions` is the only way to guess the master secret without a credential, so it MUST also limit that call per source address. `nginx.conf.example` does all of this.
 
@@ -327,7 +334,8 @@ An adapter is not part of the broker API. This section states what the two adapt
   - The SuperNode retries forever, with back-off up to 20 s, on 503, 504 and on connect, read, write and pool errors.
   - `403` makes it stop cleanly (`RunNotRunningException`). `401` makes it stop the process.
   - Any other status, including `404`, `410`, `429` and `502`, makes it give up with an error.
-  - So `session_gone` MUST become `403`. `queue_full`, `unavailable` and an RPC `timeout` MUST become `503` or `504`. A `429` from the broker MUST NOT reach the SuperNode. `unknown_dest` is a configuration fault and may become `503`.
+  - So `session_gone`, `unauthorized` and `forbidden` MUST become `403` (a clean stop). `queue_full`, `unavailable` and an RPC `timeout` MUST become `503` or `504`. A `429` from the broker MUST NOT reach the SuperNode. `unknown_dest` is a configuration fault and may become `503`.
+  - `bad_frame` and `too_large` mean an adapter fault that a retry cannot fix. They MUST NOT become `503` or `504`; the SuperNode then gives up with an error.
 - **Time budget:** the SuperNode's default call timeout is 30 s. The heartbeat call (`send-node-heartbeat`) has **5 s**. The broker round trip, plus the hub adapter, plus the SuperLink must answer a heartbeat inside 5 s. The RPC deadline of the adapter should be below 30 s.
 - **Duplicates:** a SuperNode retry after a timeout is a new channel (section 7.3), so the SuperLink may run a call twice. The adapter relies on the application's tolerance of that.
 
@@ -347,27 +355,27 @@ An adapter is not part of the broker API. This section states what the two adapt
 
 Each one is a setting, and each default is provisional. `docs/measurements.md` supports `ack_timeout`, the back-off, `recv_recheck`, the lanes and the poller count. The others are guesses.
 
-| Parameter | Default | Meaning |
-|---|---|---|
-| `poll_wait` | 25 s | The `wait` an endpoint asks of each `recv`. |
-| `pollers` | 4 | Concurrent pollers of one endpoint: `p` in section 7.4. The Flower spoke adapter uses 2. |
-| `ack_timeout` | 5 s | Time to acknowledge a delivered frame before it is delivered again. **Must exceed `p × B ÷ R`** (section 7.4). |
-| `frame_ttl` | 120 s | Longest a frame may wait in a queue. A closed channel is remembered for twice this (section 6.3). |
-| `sender_share` | 1/4 | Share of each lane's limits that one sender may use. |
-| `coalesce_delay` | 10 ms | Longest a stream adapter holds bytes before it sends a frame (section 6.2). |
-| `recv_batch_bytes` | 8 MiB | Most frame bytes in one `recv` response. |
-| `lease` | 120 s | Time a session lives after the last lease renewal. A launcher renews every 30 s. |
-| `session_ttl` | 6 h | Hard limit on a session's life. |
-| `max_frame` | 4 MiB | Largest whole frame. FLARE chunks at 1 MB. |
-| `queue_frames`, `queue_bytes` | 1024 frames, 64 MiB | Limit of the bulk lane of one address. |
-| `small_frame_bytes` | 64 KiB | Largest frame of the small lane. |
-| `queue_frames`, `small_queue_bytes` | 1024 frames, 4 MiB | Limit of the small lane of one address. |
-| `session_bytes` | 256 MiB | Limit of all bulk lanes of a session together. |
-| `recv_recheck` | 0.5 s | How often a waiting `recv` looks again (section 9.3). |
-| `reorder_bytes` | 64 MiB per channel | Most payload an endpoint holds for one channel (section 6.3). |
-| RPC deadline | 25 s | Default deadline of an RPC, below the SuperNode's 30 s call timeout (section 11.1). |
-| send back-off | 0.05 s doubling to 0.25 s | Wait after `queue_full` (section 7.4). |
-| `max_nodes` | 64 | Most nodes in a session. |
+| Parameter | Default | Section | Note |
+|---|---|---|---|
+| `poll_wait` | 25 s | 9.1 | The `wait` an endpoint asks of each `recv`. |
+| `pollers` | 4 | 7.4 | `p`. The Flower spoke adapter uses 2. |
+| `ack_timeout` | 5 s | 7.1 | **Must exceed `p × B ÷ R`** (section 7.4). |
+| `frame_ttl` | 120 s | 7.1 | A closed channel is remembered for twice this (section 6.3). |
+| `sender_share` | 1/4 | 7.4 | |
+| `coalesce_delay` | 10 ms | 6.2 | |
+| `recv_batch_bytes` | 8 MiB | 9.1 | |
+| `lease` | 120 s | 4.2 | A launcher renews every 30 s. |
+| `session_ttl` | 6 h | 4.2 | |
+| `max_frame` | 4 MiB | 5.2 | FLARE chunks at 1 MB. |
+| `queue_frames`, `queue_bytes` | 1024 frames, 64 MiB | 7.4 | Bulk lane of one address. |
+| `small_frame_bytes` | 64 KiB | 7.4 | |
+| `queue_frames`, `small_queue_bytes` | 1024 frames, 4 MiB | 7.4 | Small lane of one address. |
+| `session_bytes` | 256 MiB | 7.4 | All bulk lanes of a session. |
+| `recv_recheck` | 0.5 s | 9.3 | |
+| `reorder_bytes` | 64 MiB per channel | 6.3 | |
+| RPC deadline | 25 s | 11.1 | Below the SuperNode's 30 s call timeout. |
+| send back-off | 0.05 s doubling to 0.25 s | 7.4 | Wait after `queue_full`. |
+| `max_nodes` | 64 | 4.1 | |
 
 ## 13. Conformance tests
 
@@ -387,11 +395,11 @@ There are two conformance suites.
 
 Known limitations:
 
-1. **Mixed responses.** A small frame can share a `recv` response with bulk frames and then waits for the whole response (`docs/measurements.md`, section 2). A `recv` for the small lane alone would remove this.
-2. **A lost `recv` response.** If the response is lost after the broker handed over the frames, they return only after `ack_timeout`, so a heartbeat can arrive past Flower's 5 s (`docs/measurements.md`, section 3). A token on `recv`, which lets a client name a lost call, would remove this.
-3. **One process.** With the in-memory store, sessions live in one broker process, and a restart ends them. Several broker processes would need shared session state, which is not designed.
-4. **Flooding.** A hostile node can use its whole share of every lane, which makes each lane smaller for other senders. It cannot read other addresses or forge `src`, so this is denial of service only. Request-rate limits belong to the reverse proxy. Tighter limits are possible if the nodes of one session are ever mutually untrusted.
-5. **Flower duplicates.** A repeated call from a SuperNode runs again at the SuperLink (section 7.3). Tolerance of this is checked for one app only (`docs/measurements.md`, section 1).
+1. **Mixed responses.** A small frame can share a `recv` response with bulk frames and wait for all of it (`docs/measurements.md`, section 2). A `recv` for the small lane alone would fix this.
+2. **A lost `recv` response.** The frames return only after `ack_timeout`, so a heartbeat can arrive past Flower's 5 s (`docs/measurements.md`, section 3). A token on `recv`, which lets a caller name a lost call, would fix this.
+3. **One process.** Sessions live in one broker process (restart: section 7.3). Several processes would need shared session state, which is not designed.
+4. **Flooding.** A hostile node can use its whole share of every lane (section 7.4). This is denial of service only: it cannot read other addresses or forge `src`. Request-rate limits belong to the reverse proxy. Tighter limits are possible if a session's nodes are ever mutually untrusted.
+5. **Flower duplicates.** A repeated SuperNode call runs again at the SuperLink (section 7.3). Tolerance is checked for one app only (`docs/measurements.md`, section 1).
 6. **FLARE timeouts.** FLARE's job-level heartbeat and cell request timeouts (in `nvflare/private/`) have not been analysed. A slow broker could trip them.
 
 Out of scope for this specification:

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Message broker HTTP API
-  version: "0.4"
+  version: "0.5"
   description: |
     The broker's HTTP API, as described in `spec.md` (sections 9 and 10). The broker never starts a
     connection. A node or the launcher calls it. Frames are opaque bytes; their layout is in
@@ -10,6 +10,10 @@ info:
     Every request except `POST /sessions` carries `Authorization: Bearer <credential>`.
     A reverse proxy must rate-limit `POST /sessions` per source address (it is the only way to
     guess the master secret).
+
+    Errors come as JSON `{"error": <code>, "detail": <text>}`. Two exceptions: a path that matches no
+    route, and a `HEAD` request, get aiohttp's plain-text `404` or `405`. The server never sends
+    `503` (`unavailable`); a proxy may.
 servers:
   - url: https://broker.example.com
 security:
@@ -37,6 +41,9 @@ paths:
       - {$ref: "#/components/parameters/sid"}
     delete:
       summary: End the session (admin). Idempotent.
+      description: |
+        Returns `204` for any session that is already gone, whatever the credential. A missing
+        `Authorization` header still gives `401`.
       responses:
         "204": {description: The session is gone.}
         "401": {$ref: "#/components/responses/Error"}
@@ -49,6 +56,7 @@ paths:
       description: |
         All or nothing. An address that has not joined yet is minted again with a new credential
         (the old one stops working). An address that has joined gives `conflict`.
+        `400` means an invalid or duplicate address, or more than `max_nodes` nodes in the session.
       requestBody:
         required: true
         content:
@@ -73,6 +81,7 @@ paths:
         "403": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
         "410": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
   /sessions/{sid}/renew:
     parameters:
       - {$ref: "#/components/parameters/sid"}
@@ -97,6 +106,9 @@ paths:
       - {$ref: "#/components/parameters/sid"}
     get:
       summary: Which nodes have joined (admin)
+      description: |
+        `idle` restarts when a `recv` starts or returns frames, and on `send` and `ack`. It does not
+        restart when an empty long poll ends, so a healthy poller can show `idle` up to its `wait`.
       responses:
         "200":
           description: Map of address to presence.
@@ -181,7 +193,7 @@ paths:
         "404": {$ref: "#/components/responses/Error"}
         "410": {$ref: "#/components/responses/Error"}
         "413": {$ref: "#/components/responses/Error"}
-        "429": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/QueueFull"}
   /sessions/{sid}/recv:
     parameters:
       - {$ref: "#/components/parameters/sid"}
@@ -190,14 +202,14 @@ paths:
       description: |
         Returns at least one frame, or `204` after `wait` seconds. Each frame must be acknowledged
         with `POST /ack` soon after receipt, or it is delivered again after `ack_timeout`.
-        The body is a series of records. Each record is: 4 bytes record length (big-endian),
-        8 bytes delivery id (big-endian), 1 byte source length, the source address (UTF-8), then the
-        frame bytes (the rest of the record).
+        The body is a series of records. Each record is: 4 bytes record length (big-endian, counting
+        the bytes after these 4, not itself), 8 bytes delivery id (big-endian), 1 byte source length,
+        the source address (UTF-8), then the frame bytes (the rest of the record).
       parameters:
         - name: wait
           in: query
-          schema: {type: number, minimum: 0, default: 0}
-          description: Seconds to wait for a frame. The server caps it at 30.
+          schema: {type: number, default: 0}
+          description: Seconds to wait for a frame. A negative value counts as 0. The server caps it at 30.
       responses:
         "200":
           description: One or more records.
@@ -205,6 +217,7 @@ paths:
             application/octet-stream:
               schema: {type: string, format: binary}
         "204": {description: No frame arrived in time.}
+        "400": {$ref: "#/components/responses/Error"}
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "410": {$ref: "#/components/responses/Error"}
@@ -231,6 +244,7 @@ paths:
         "401": {$ref: "#/components/responses/Error"}
         "403": {$ref: "#/components/responses/Error"}
         "410": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/Error"}
 components:
   securitySchemes:
     bearer: {type: http, scheme: bearer}
@@ -251,6 +265,13 @@ components:
             required: [remaining]
             properties:
               remaining: {type: number}
+    QueueFull:
+      description: A queue limit, the session limit or the sender's share was reached. Retry with back-off.
+      headers:
+        Retry-After: {schema: {type: integer}, description: Seconds to wait before retrying.}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
     Error:
       description: |
         An error. `error` is the abstract code of `spec.md` section 8. Status mapping:
@@ -258,12 +279,14 @@ components:
         queue_full 429 (with `Retry-After`), too_large 413, bad_frame 400, unavailable 503.
       content:
         application/json:
-          schema:
-            type: object
-            required: [error]
-            properties:
-              error:
-                type: string
-                enum: [unauthorized, forbidden, session_gone, unknown_dest, conflict, queue_full,
-                       too_large, bad_frame, unavailable]
-              detail: {type: string}
+          schema: {$ref: "#/components/schemas/Error"}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          enum: [unauthorized, forbidden, session_gone, unknown_dest, conflict, queue_full,
+                 too_large, bad_frame, unavailable]
+        detail: {type: string}

@@ -300,3 +300,10 @@ async def test_a_waiting_recv_sees_a_redelivery_within_the_recheck_time(make):
     t = time.monotonic()
     got = await n["b"].recv(3)  # waits; the store redelivers silently after 0.2 s
     assert got and got[0].frame == b"m" and time.monotonic() - t < 0.2 + 0.1 + 0.3
+
+
+@pytest.mark.parametrize("kw", [dict(queue_bytes=3, max_frame=4), dict(session_bytes=3, max_frame=4),
+                                dict(small_queue_bytes=5, small_frame_bytes=10, max_frame=100)])
+def test_limits_that_can_never_admit_a_legal_frame_are_refused(kw):
+    with pytest.raises(ValueError):
+        BrokerCore("m", Limits(**kw))

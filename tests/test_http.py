@@ -110,3 +110,33 @@ def test_openapi_file_is_valid_and_matches_the_routes():
     app = make_app(BrokerCore("m"))
     real = {(r.method, r.resource.canonical) for r in app.router.routes()}
     assert documented == real
+
+
+async def test_client_hanging_up_during_recv_is_not_a_server_error(caplog):
+    mb = BrokerCore("m", Limits(lease=0, ack_timeout=0.3))
+    server = TestServer(make_app(mb))
+    await server.start_server()
+    http = BrokerClient(str(server.make_url("")))
+    sid, acred = await http.register("m")
+    creds = await http.mint(sid, acred, ["a", "b"])
+    await http.send(sid, creds["a"], "b", b"hello", None)
+    real_recv = mb.recv
+
+    async def recv_then_hang_up(*args):
+        got = await real_recv(*args)  # the frames are taken...
+        for conn in server.runner.server.connections:  # ...and the client leaves before the response is written
+            conn.transport.close()  # no await in between, as when the hang-up lands just before prepare()
+        return got
+    mb.recv = recv_then_hang_up
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        writer.write(f"GET /sessions/{sid}/recv HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {creds['b']}\r\n\r\n".encode())
+        await writer.drain()
+        await asyncio.sleep(0.3)
+        mb.recv = real_recv
+        again = await http.recv(sid, creds["b"], 0)  # not lost: back after ack_timeout
+        assert [d.frame for d in again] == [b"hello"]
+        assert not [r for r in caplog.records if r.exc_info], "the hang-up was logged as a server error"
+    finally:
+        await http.close()
+        await server.close()

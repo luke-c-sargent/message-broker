@@ -61,6 +61,9 @@ async def errors(request: web.Request, handler) -> web.StreamResponse:
             log.warning("%s %s %s denied: %s", _ip(request), request.method, request.path, e)
         headers = {"Retry-After": str(int(RETRY_AFTER))} if e.code == "queue_full" else {}
         return web.json_response({"error": e.code, "detail": e.detail}, status=STATUS[e.code], headers=headers)
+    except ConnectionResetError:  # the client hung up mid-response; unacked frames come back after ack_timeout
+        log.info("%s %s %s: client went away", _ip(request), request.method, request.path)
+        return web.Response(status=499)
     except web.HTTPRequestEntityTooLarge:
         return web.json_response({"error": "too_large", "detail": "body too large"}, status=413)
 
